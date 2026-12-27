@@ -91,16 +91,34 @@ defmodule Lua.VM.State do
             # require globals to be a real Lua table so `_ENV` reassignment
             # can redirect global access.
             g_ref: nil,
+            # The id that makes a running loop look at collecting. 2^58, which
+            # no run allocates up to, when collection is not automatic: an integer
+            # like the ids it is compared with, which the check on every return
+            # does faster than it compares a number with an atom. Not in `gc`: it
+            # is read there, and one key of this struct costs less than a key of a
+            # map inside it. `Lua.VM.Dispatcher` repeats the number.
+            gc_at: 0x0400_0000_0000_0000,
             # The collector's bookkeeping, in one field so that a state which never
             # collects copies one word for it. The write barrier reads `young_from`
             # and `remembered`.
             gc: %{
               young_from: 0,
               remembered: %{},
+              # The private keys put since the last collection.
+              private_written: %{},
+              # How many allocations a running loop leaves between minor
+              # collections, as the last one measured. `minor_after` at least.
+              wait: 0,
               auto?: false,
               minor_after: 1_000,
               major_pause: 200,
-              major_at: 0
+              major_at: 0,
+              run_major_at: 0,
+              run_major_pin: 0,
+              major_id: 0,
+              # The collection a script asked for with `collectgarbage()`, which
+              # waits for the next point that has the roots.
+              requested: nil
             },
             # Memoizes parsed `string.format` templates (format string ->
             # compiled segment list) so a format string reused across calls —
@@ -149,13 +167,20 @@ defmodule Lua.VM.State do
           private: map(),
           multi_return_count: non_neg_integer(),
           g_ref: nil | {:tref, non_neg_integer()},
+          gc_at: non_neg_integer(),
           gc: %{
             young_from: non_neg_integer(),
             remembered: %{optional(non_neg_integer()) => true},
+            private_written: %{optional(term()) => true},
+            wait: non_neg_integer(),
             auto?: boolean(),
             minor_after: pos_integer(),
             major_pause: pos_integer(),
-            major_at: non_neg_integer()
+            major_at: non_neg_integer(),
+            run_major_at: non_neg_integer(),
+            run_major_pin: non_neg_integer(),
+            major_id: non_neg_integer(),
+            requested: nil | :major | :step
           },
           format_cache: %{optional(binary()) => list()},
           rand_state: :rand.state() | nil,
@@ -624,8 +649,17 @@ defmodule Lua.VM.State do
   Stores a private value not exposed to Lua.
   """
   @spec put_private(t(), term(), term()) :: t()
-  def put_private(%__MODULE__{} = state, key, value) do
+  def put_private(%__MODULE__{gc: %{young_from: 0}} = state, key, value) do
     %{state | private: Map.put(state.private, key, value)}
+  end
+
+  # After a collection, `Lua.VM.GC` reads again only what was put since.
+  def put_private(%__MODULE__{gc: gc} = state, key, value) do
+    %{
+      state
+      | private: Map.put(state.private, key, value),
+        gc: %{gc | private_written: Map.put(gc.private_written, key, true)}
+    }
   end
 
   @doc """
@@ -640,7 +674,11 @@ defmodule Lua.VM.State do
   Deletes a private value.
   """
   @spec delete_private(t(), term()) :: t()
-  def delete_private(%__MODULE__{} = state, key) do
-    %{state | private: Map.delete(state.private, key)}
+  def delete_private(%__MODULE__{gc: gc} = state, key) do
+    %{
+      state
+      | private: Map.delete(state.private, key),
+        gc: %{gc | private_written: Map.delete(gc.private_written, key)}
+    }
   end
 end
