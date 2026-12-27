@@ -483,8 +483,11 @@ Lua.decode!(lua, config)
 #=> [{"name", "Ada"}]
 ```
 
-Weak tables are not supported: a `__mode` metatable has no effect. A `__gc`
-metamethod is never called.
+A script can make a table weak with a `__mode` metatable field, for example for
+a cache that must not keep its entries alive. Under `gc: :auto` full collections
+remove the entries, as does `Lua.gc/2` with `mode: :major`; with collection off
+`__mode` has no effect. `Lua.gc/2` lists the rules. Finalizers are not
+supported: a `__gc` metamethod is never called.
 
 ## Watching it
 
