@@ -5,77 +5,208 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-> Upgrading from a Luerl-based `0.x` release? See
-> [Upgrading from 0.x](#upgrading-from-0x-luerl-based-versions) below, or the
-> full [Migrating to 1.0](guides/migrating-to-1.0.md) guide for step-by-step
-> before/after code.
+**Upgrading?** From 1.1, see [Upgrading to 1.2](guides/upgrading-to-1.2.md).
+From a Luerl-based 0.x release, see [Migrating to 1.0](guides/migrating-to-1.0.md).
 
-## Upgrading from 0.x (Luerl-based versions)
+## [1.2.0] - 2026-12-28
 
-`1.0.0` replaces the Luerl backend with an Elixir-native Lua 5.3 VM, and
-Luerl is no longer a runtime dependency. Most code built on the high-level
-`Lua` API (`Lua.new/1`, `Lua.eval!/2`, `Lua.set!/3`, `deflua`,
-`Lua.load_api/2`) keeps working unchanged. The breaking changes are all at
-the value-encoding and error boundaries:
+This release adds a garbage collector, so a Lua state that lives for a long time no longer has to grow
+without end. It also gives you finer control over what scripts can call, and an easy way to pass structs
+to a script and read them back. It fixes a [security problem in `require`](#security), and some changes
+can break code that worked on 1.1.0: read [Upgrading to 1.2](guides/upgrading-to-1.2.md) before you
+upgrade.
 
-- **Encoded table / userdata / function tags changed.** Values that carried
-  Luerl's internal tags now use the new VM's representation: tables are
-  `{:tref, integer()}` (was `:luerl.tref()`), userdata is
-  `{:udref, integer()}` (was `:luerl.usdref()`), and Elixir-defined Lua
-  callables are `{:native_func, fun}` (was `:luerl.erl_func()`); compiled Lua
-  functions are `{:lua_closure, _, _}`. If you pattern-matched the old
-  tuples, update the patterns — better still, treat encoded refs as opaque
-  and round-trip them through `Lua.decode!/2`.
-- **MFA callback encoding was removed.** `Lua.encode!/2` no longer accepts the
-  `{module(), atom(), list()}` MFA tuple form. Replace it with a function
-  literal or a `deflua` callback.
-- **Parser error messages have a new format.** The Luerl-style
-  `"Line 1: syntax error before: ';'"` is gone; the native parser produces
-  messages like `"Expected expression"`, with rich structured data available
-  via `Lua.Parser.parse_structured/1`. Assertions that string-matched the old
-  wording need updating.
-- **64-bit integers wrap on overflow.** Arithmetic and bitwise ops follow Lua
-  5.3 §3.4.1 (wrap-around at 2^63) instead of widening to bignums as Luerl
-  did. Code depending on arbitrary-precision integer results will now see
-  wrapped values.
-- **Chunks are self-contained.** `Lua.Chunk` now holds a compiled prototype
-  and is reusable across `Lua.eval!/2` calls; there is no separate load step.
-- **Exceptions are public.** `Lua.RuntimeException` and `Lua.CompilerException`
-  are documented, so user code can rescue and pattern-match them.
+### Highlights
 
-Everything else — the default sandbox, `_G`/`_ENV` semantics, metatables, and
-the standard-library surface — is compatible. The full breaking-change list
-is in the [`1.0.0-rc.0`](#100-rc0---2026-05-26) entry below.
+#### Garbage collection
 
-## [Unreleased]
+Until now a state kept every table a script ever created, even when nothing used it any more. If you keep
+one state for a long time, such as one per customer or per game world, it could only grow. Now it can
+free what is no longer in use, between your calls and also during a long script:
+
+```elixir
+lua = Lua.new(gc: :auto)
+{_, lua} = Lua.eval!(lua, "function handle(id) local request = {id = id}; return request.id end")
+
+lua =
+  Enum.reduce(1..200_000, lua, fn id, lua ->
+    {[^id], lua} = Lua.call_function!(lua, [:handle], [id])
+    lua
+  end)
+
+map_size(lua.state.tables)
+# without gc: :auto    200013 tables, in a process of 50 MB
+# with gc: :auto           22 tables, in a process of 0.01 MB
+```
+
+It is off unless you ask for it. ([#511](https://github.com/deviceio/lua/pull/511), [#575](https://github.com/deviceio/lua/pull/575))
+
+Read more: [The full rules and `:telemetry` events, in `Lua.gc/2`](`Lua.gc/2`), [Memory over time](guides/untrusted-scripts.md#memory-over-time) and [What to check before you turn it on](guides/upgrading-to-1.2.md#if-you-turn-on-garbage-collection).
+
+#### Weak tables
+
+A cache normally keeps everything you put in it. With the collector on, a script can make a cache that
+forgets an object once the rest of the script has. ([#582](https://github.com/deviceio/lua/pull/582))
+
+```lua
+local reports = setmetatable({}, { __mode = "k" })  -- "k": do not keep the keys alive
+
+local user = { name = "Ada" }
+reports[user] = "a long report about Ada"
+
+user = nil          -- the script is done with this user
+collectgarbage()
+return next(reports)
+-- with __mode       nil: the report is gone too
+-- without __mode    the user and the report stay for as long as the cache does
+```
+
+Read more: [Weak tables, in `Lua.gc/2`](`m:Lua#gc/2-weak-tables`).
+
+#### Choose what scripts can call
+
+`Lua.Sandbox` replaces lists of blocked paths with names, written the way a script writes them. ([#534](https://github.com/deviceio/lua/pull/534))
+
+```elixir
+Lua.new(sandbox: Lua.Sandbox.allow("os.getenv"))              # the safe default, and one more
+Lua.new(sandbox: Lua.Sandbox.only([:base, :string, :table]))  # nothing but these
+```
+
+Read more: [`Lua.Sandbox`](`Lua.Sandbox`) and [Security and sandboxing](guides/sandboxing.md).
+
+#### Structs in, structs out
+
+Name the fields a script may see with `Lua.Encoder`, and read a table back as a struct with
+`Lua.decode!/3`. ([#549](https://github.com/deviceio/lua/pull/549), [#570](https://github.com/deviceio/lua/pull/570))
+
+```elixir
+defmodule User do
+  @derive {Lua.Encoder, only: [:id, :name]}
+  defstruct [:id, :name, :password_hash]
+end
+
+# In: the script gets a table with the two fields you named
+lua = Lua.set!(Lua.new(), [:user], %User{id: 1, name: "ada", password_hash: "secret"})
+
+{[seen, table], lua} =
+  Lua.eval!(lua, """
+  user.name = user.name:upper()
+  return tostring(user.password_hash), user
+  """, decode: false)
+
+seen   # "nil"
+
+# Out: the table becomes a struct again
+Lua.decode!(lua, table, into: User)
+# %User{id: 1, name: "ADA", password_hash: nil}
+```
+
+Read more: [Structs in, with `Lua.Encoder`](`Lua.Encoder`) and [Structs out, with `Lua.decode!/3`](`Lua.decode!/3`).
+
+#### A time limit
+
+`Lua.set_deadline/2` stops a script that runs too long. It is not exact, so also run untrusted scripts in
+a process you can kill. ([#520](https://github.com/deviceio/lua/pull/520))
+
+```elixir
+Lua.new() |> Lua.set_deadline(100) |> Lua.eval!("while true do end")
+# after 100 ms, raises "deadline exceeded"
+```
+
+Read more: [`Lua.set_deadline/2`](`Lua.set_deadline/2`), [What a script can spend](guides/untrusted-scripts.md#what-a-script-can-spend) and [When you still need a process](guides/untrusted-scripts.md#when-you-still-need-a-process).
+
+### Performance
+
+Most scripts run at about the same speed as on 1.1.0. These changed, and the
+[guide](guides/upgrading-to-1.2.md#if-you-care-about-speed) has the rest:
+
+- **Faster:** adding and removing 2,000 items on a table used as a stack (66 ms to 1.2 ms), finding text
+  at the far end of a long string (62 to 8 microseconds), `Lua.new/1` (0.5 to 0.3 microseconds), and
+  decoding lists of tables (20 to 35% less time). ([#528](https://github.com/deviceio/lua/pull/528), [#583](https://github.com/deviceio/lua/pull/583), [#586](https://github.com/deviceio/lua/pull/586), [#588](https://github.com/deviceio/lua/pull/588), [#590](https://github.com/deviceio/lua/pull/590), [#593](https://github.com/deviceio/lua/pull/593))
+- **Slower:** appending to a string in a loop (up to about 6%, [#581](https://github.com/deviceio/lua/pull/581)), and creating closures and calling methods
+  on objects (up to about 5%).
+
+### Security
+
+A script could read files through `require`: a Lua file ran, and for any other file the error message
+quoted some of its lines. This affects 1.0.0 and 1.1.0, only if you enabled `require`, which is off by
+default. If you did, and you run scripts you do not trust, upgrade.
+[What to do](guides/upgrading-to-1.2.md#if-you-let-scripts-call-require). ([#526](https://github.com/deviceio/lua/pull/526))
+
+### Breaking changes
+
+[Upgrading to 1.2](guides/upgrading-to-1.2.md) says what to do about each of these.
+
+**What scripts can reach**
+
+- `require` finds no files until you set a path, and a script cannot change where it looks. ([#526](https://github.com/deviceio/lua/pull/526))
+- Only `debug.traceback` and `debug.getinfo` are allowed by default. ([#527](https://github.com/deviceio/lua/pull/527))
+- `require` follows `package.searchers`, `package.preload` and `package.loaded` as standard Lua does. ([#518](https://github.com/deviceio/lua/pull/518), [#559](https://github.com/deviceio/lua/pull/559), [#566](https://github.com/deviceio/lua/pull/566))
+
+**Limits**
+
+- Building strings, `load`, `require` and some other slow work cost more of `:max_instructions`. ([#507](https://github.com/deviceio/lua/pull/507), [#521](https://github.com/deviceio/lua/pull/521), [#529](https://github.com/deviceio/lua/pull/529), [#574](https://github.com/deviceio/lua/pull/574), [#581](https://github.com/deviceio/lua/pull/581))
+- Source nested more than 200 levels deep does not compile. ([#563](https://github.com/deviceio/lua/pull/563), [#574](https://github.com/deviceio/lua/pull/574))
+- Elixir functions that hold very large data are refused. ([#519](https://github.com/deviceio/lua/pull/519), [#529](https://github.com/deviceio/lua/pull/529))
+
+**Numbers**
+
+- Infinity and NaN reach Elixir as `:inf`, `:neg_inf` and `:nan`, and calculations that raised now return them. ([#532](https://github.com/deviceio/lua/pull/532))
+- Floats become text with at most 14 digits: `0.1 + 0.2` prints as `0.3`. ([#558](https://github.com/deviceio/lua/pull/558), [#564](https://github.com/deviceio/lua/pull/564))
+
+**Values between Elixir and Lua**
+
+- Atoms, maps and structs are converted in error reasons and in the arguments of `Lua.call_function/3`.
+  An atom that your function returns becomes a string. It used to raise. ([#497](https://github.com/deviceio/lua/pull/497), [#549](https://github.com/deviceio/lua/pull/549))
+- Map keys that are not strings, numbers, booleans or atoms raise. ([#549](https://github.com/deviceio/lua/pull/549))
+- `Lua.Table.deep_cast/1` returns a list only for a table with keys 1 to n. ([#568](https://github.com/deviceio/lua/pull/568))
+- Some error messages are worded differently. ([#497](https://github.com/deviceio/lua/pull/497), [#549](https://github.com/deviceio/lua/pull/549), [#559](https://github.com/deviceio/lua/pull/559), [#564](https://github.com/deviceio/lua/pull/564), [#576](https://github.com/deviceio/lua/pull/576), [#579](https://github.com/deviceio/lua/pull/579))
+
+**Running scripts**
+
+- A bare `return` returns `[]`, not `[nil]`. ([#566](https://github.com/deviceio/lua/pull/566))
+- Malformed string patterns raise. They used to answer "no match". ([#504](https://github.com/deviceio/lua/pull/504))
+- Some library functions raise for a wrong argument that they ignored. ([#525](https://github.com/deviceio/lua/pull/525), [#564](https://github.com/deviceio/lua/pull/564))
+- A misplaced `break` or `goto`, and `a # b`, no longer compile. ([#508](https://github.com/deviceio/lua/pull/508), [#563](https://github.com/deviceio/lua/pull/563), [#566](https://github.com/deviceio/lua/pull/566))
+- `__unm`, `__len` and `__bnot` functions get two arguments, and numbers in `..` no longer use the string `__concat`. ([#548](https://github.com/deviceio/lua/pull/548), [#554](https://github.com/deviceio/lua/pull/554))
+- `tostring` of a built-in function gives different text. ([#529](https://github.com/deviceio/lua/pull/529), [#559](https://github.com/deviceio/lua/pull/559))
 
 ### Changed
 
-- A `deflua` that returns a map, a struct or a list of pairs without encoding it now
-  behaves like any other unencoded return. `pcall` sees only `error in host function`,
-  and `:original` on the `Lua.RuntimeException` is an `%ArgumentError{}` instead of a
-  keyword list. `Exception.message/1` reads as before.
+- The library has its first runtime dependency, [`:telemetry`](guides/upgrading-to-1.2.md#bump-the-dependency). ([#511](https://github.com/deviceio/lua/pull/511))
+- Scripts you compiled and saved on 1.1.0 still run. Ones saved by 1.2.0 can report wrong
+  errors on 1.1.0, so [keep the source](guides/upgrading-to-1.2.md#if-you-save-compiled-scripts). ([#586](https://github.com/deviceio/lua/pull/586))
 
-  If you match on `:original` for this case, match `%ArgumentError{message: message}`
-  instead of `[function: _, scope: _, message: message]`. The message is now the whole
-  sentence, including the function name. If a script reads the text `pcall` returns
-  here, encode the value with `Lua.encode!/2` before returning it, or use
-  `runtime_exception!/1` to send the script a message of your own.
+### Also added
+
+- Elixir functions that scripts call can return maps, lists of maps, functions, and structs with a `Lua.Encoder`. ([#497](https://github.com/deviceio/lua/pull/497), [#549](https://github.com/deviceio/lua/pull/549))
+- `Lua.new(max_source_bytes: 100_000)` refuses longer source. It is off by default. ([#574](https://github.com/deviceio/lua/pull/574))
+- `package.searchers`, which a script can extend to load modules from anywhere, and `package.config`. ([#559](https://github.com/deviceio/lua/pull/559))
+- `config :lua, check_reloads: false` skips a check that `Lua.new/1` makes in development. ([#562](https://github.com/deviceio/lua/pull/562))
+- Guides to [running untrusted scripts](guides/untrusted-scripts.md) and to
+  [`require` and third-party libraries](guides/require-and-libraries.md). ([#546](https://github.com/deviceio/lua/pull/546), [#571](https://github.com/deviceio/lua/pull/571))
+
+### Deprecated
+
+- The `:sandboxed` and `:exclude` options of `Lua.new/1`, in favor of `:sandbox`. They work in every 1.x
+  release and are to be removed in 2.0. ([#534](https://github.com/deviceio/lua/pull/534))
 
 ### Fixed
 
-- A `deflua` can return a list that starts with a table, userdata or native function
-  reference, such as `[table]`. It was refused as a keyword list.
-- `string.gsub` reports an out-of-range capture in the replacement string as
-  `invalid capture index %2`, as Lua 5.3 does, without the trailing
-  `in replacement string`.
-- The "decimal escape too large" syntax error is now always valid UTF-8, so
-  printing or logging it no longer raises. Invalid bytes in the quoted source
-  appear as `\ddd` escapes. (#499)
-- `Lua.AST.PrettyPrinter` output parses again when a string, table or other
-  literal is called, indexed or used as a method receiver: it now prints
-  `("abc"):upper()`, and keeps a statement that starts with `(` separate from
-  the one before it. (#499)
+The [guide](guides/upgrading-to-1.2.md#if-you-worked-around-a-bug) has the full list.
+
+- **Numbers:** `%` with floats could give a wrong remainder, and NaN was not always treated as a number. ([#517](https://github.com/deviceio/lua/pull/517), [#545](https://github.com/deviceio/lua/pull/545))
+- **Pattern matching:** the `%f[set]` pattern works, and sets, repeats and `string.gsub` with a table
+  follow Lua 5.3. ([#504](https://github.com/deviceio/lua/pull/504), [#507](https://github.com/deviceio/lua/pull/507))
+- **Comparing and sorting:** `__eq`, `__lt` and `__le` always give a boolean, and `table.sort` uses `__lt`. ([#576](https://github.com/deviceio/lua/pull/576))
+- **Control flow:** `goto` could jump to the wrong label. ([#563](https://github.com/deviceio/lua/pull/563))
+- **State:** changes a Lua function made before it failed are kept, re-raising its error no longer refills
+  the instruction budget, and a function used in another state no longer changes that state's variables. ([#521](https://github.com/deviceio/lua/pull/521), [#525](https://github.com/deviceio/lua/pull/525), [#578](https://github.com/deviceio/lua/pull/578))
+- **`SafeLua` recipe:** if you copied it from the sandboxing guide,
+  [copy it again](guides/upgrading-to-1.2.md#if-you-copied-the-safelua-recipe). ([#534](https://github.com/deviceio/lua/pull/534))
+- **Source tools:** <code>Lua.AST.PrettyPrinter</code> writes source that parses back to the same tree, and
+  a script with 16,000 functions compiles in 0.2 seconds, not 15. ([#499](https://github.com/deviceio/lua/pull/499), [#508](https://github.com/deviceio/lua/pull/508), [#539](https://github.com/deviceio/lua/pull/539))
+- The library compiles without warnings on Elixir 1.20. ([#530](https://github.com/deviceio/lua/pull/530))
 
 ## [1.1.0] - 2026-12-22
 
@@ -1197,6 +1328,7 @@ API is intended to be stable. Please report any regressions before final.
 - Upgrade to Luerl 1.4.1
 - Tables must now be explicitly decoded when receiving as arguments `deflua` and other Elixir callbacks
 
+[1.2.0]: https://github.com/deviceio/lua/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/deviceio/lua/compare/v1.0.2...v1.1.0
 [1.0.2]: https://github.com/deviceio/lua/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/deviceio/lua/compare/v1.0.0...v1.0.1
