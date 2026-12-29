@@ -28,6 +28,8 @@ defmodule Lua.VM.Files do
   @entry_units 8
   # And for each open file that may be looked at, when one is saved.
   @handle_units 8
+  # And for each name in a listing.
+  @name_units 64
   # What any use of a file costs, also one that is refused.
   @op_units 256
   # Checking and normalizing one byte of a path, or working out why not.
@@ -38,7 +40,8 @@ defmodule Lua.VM.Files do
   # something to save there (there is at most one), `whole` is the id of the one
   # that holds its file whole, and `waiting` what saving them all would add.
   # These three are kept as handles change, so no use of a file walks them all.
-  # `bytes` and `files` are what scripts added, net. `unsaved` is what could not
+  # `bytes` and `files` are what scripts added, net, and `directories` the ones
+  # they made and have not removed. `unsaved` is what could not
   # be saved and no script was told about. `failure` is the last
   # `Lua.FileError`.
   defstruct [
@@ -55,13 +58,16 @@ defmodule Lua.VM.Files do
     bytes: 0,
     files: 0,
     temps: 0,
-    unsaved: []
+    directories: MapSet.new(),
+    unsaved: [],
+    copies_stay?: false
   ]
 
   defmodule Handle do
     @moduledoc false
 
-    # type:  :read, :write (at the end only), :update, :stdin, :stdout
+    # type:  :read, :write (at the end only), :update, :stdin, :stdout, or
+    #        :gone for one whose file a script removed or renamed another over
     # pos:   the place to read or, for :update, to write
     # cursor: where an append-only file was moved to, until its next write
     # file_size: what a :write file found the file to be, when others change it
@@ -136,7 +142,9 @@ defmodule Lua.VM.Files do
           waiting: 0,
           bytes: 0,
           files: 0,
+          directories: MapSet.new(),
           unsaved: [],
+          copies_stay?: false,
           failure: nil,
           input: stdin,
           output: stdout
@@ -324,15 +332,71 @@ defmodule Lua.VM.Files do
     with {:ok, old, state} <- size_of(state, path),
          more_bytes = size - (old || 0),
          more_files = if(old, do: 0, else: 1),
-         :ok <- allowed(state.cold.files, size, more_bytes, more_files),
-         {:ok, state} <- call(state, size, {:write, path}, &Backend.write(&1, path, content)) do
+         {:ok, state} <- within(state, allowed(state.cold.files, size, more_bytes, more_files)),
+         {:ok, state} <- write_file(state, path, content, old) do
       state = update(state, &%{&1 | bytes: max(&1.bytes + more_bytes, 0), files: &1.files + more_files})
       {:ok, refresh(state, path, size, writer)}
-    else
-      {:error, kind} -> {:error, kind, state}
+    end
+  end
+
+  defp within(state, :ok), do: {:ok, state}
+  defp within(state, {:error, kind}), do: {:error, kind, state}
+  # An answer that already has the state to go on with.
+  defp within(_before, {:error, _kind, _after} = error), do: error
+
+  # Writes a file. `old` is the size of what is there, or `nil`. A new file may
+  # come with new directories, which a file system may make without saying so, so
+  # they are looked for and counted before the write.
+  defp write_file(state, path, content, nil) do
+    with {:ok, missing, state} <- missing(state, Backend.dirname(path), []),
+         {:ok, state} <- within(state, directory_room(state, missing)) do
+      write_making_parents(state, path, content, missing)
+    end
+  end
+
+  defp write_file(state, path, content, _old), do: write_call(state, path, content)
+
+  # A file system says `:enoent` when it wants the directories made first.
+  defp write_making_parents(state, path, content, missing) do
+    case write_call(state, path, content) do
+      {:ok, state} ->
+        {:ok, made(state, missing)}
+
+      {:error, :enoent, state} when missing != [] ->
+        deepest = List.last(missing)
+
+        with {:ok, state} <- call(state, 0, {:write, deepest}, &Backend.mkdir(&1, deepest)),
+             do: write_call(made(state, missing), path, content)
+
+      error ->
+        error
+    end
+  end
+
+  defp write_call(state, path, content),
+    do: call(state, byte_size(content), {:write, path}, &Backend.write(&1, path, content))
+
+  # The directories from `path` up that are not there, the highest first.
+  defp missing(state, "/", acc), do: {:ok, acc, state}
+
+  defp missing(state, path, acc) do
+    case stat(state, path) do
+      {:ok, %{type: :directory}, state} -> {:ok, acc, state}
+      {:ok, _other, state} -> {:error, :enotdir, state}
+      {:error, :enoent, state} -> missing(state, Backend.dirname(path), [path | acc])
       error -> error
     end
   end
+
+  # The directories a script makes are limited to as many as its files, and
+  # counted apart from them. One that was counted before is not counted again.
+  defp directory_room(%{cold: %{files: %{directories: directories, limits: limits}}}, paths) do
+    new = Enum.count(paths, &(not MapSet.member?(directories, &1)))
+
+    if new > 0 and MapSet.size(directories) + new > limits.max_files, do: {:error, :enospc}, else: :ok
+  end
+
+  defp made(state, paths), do: update(state, &%{&1 | directories: Enum.into(paths, &1.directories)})
 
   defp refresh(state, path, size, writer) do
     Enum.reduce(state.cold.files.handles, state, fn
@@ -465,7 +529,7 @@ defmodule Lua.VM.Files do
   defp remove_temporary(state, path) do
     with {:ok, size, state} when is_integer(size) <- size_of(state, path),
          {:ok, state} <- call(state, 0, nil, &Backend.rm(&1, path)) do
-      update(state, &%{&1 | bytes: max(&1.bytes - size, 0), files: max(&1.files - 1, 0)})
+      state |> release(size) |> keep_directory(Backend.dirname(path))
     else
       {:ok, nil, state} -> state
       {:error, _kind, state} -> state
@@ -477,12 +541,251 @@ defmodule Lua.VM.Files do
     n = state.cold.files.temps + 1
     state = update(state, &%{&1 | temps: n})
     path = "/tmp/lua_#{n}"
+    %{max_path_bytes: max_bytes, max_path_depth: max_depth} = state.cold.files.limits
 
-    case stat(state, path) do
-      {:error, :enoent, state} -> {:ok, path, state}
-      {:ok, _taken, state} -> temp_path(state)
-      {:error, kind, state} -> {:error, kind, path, state}
+    # A name no script could open or remove again is not handed out.
+    if byte_size(path) > max_bytes or length(Backend.split(path)) > max_depth do
+      {:error, :enametoolong, path, state}
+    else
+      case stat(state, path) do
+        {:error, :enoent, state} -> {:ok, path, state}
+        {:ok, _taken, state} -> temp_path(state)
+        {:error, kind, state} -> {:error, kind, path, state}
+      end
     end
+  end
+
+  @doc "Makes an empty file under `/tmp`, as `os.tmpname` does, and gives its path."
+  def temp_file(state) do
+    with {:ok, path, state} <- temp_path(state),
+         {:ok, state} <- within(state, changeable(state, path, "w")),
+         {:ok, state} <- store(state, path, "", nil) do
+      {:ok, path, state}
+    else
+      {:error, kind, _path, state} -> {:error, kind, state}
+      error -> error
+    end
+  end
+
+  # ── names ──────────────────────────────────────────────────────────────────
+
+  # What removes, moves or makes a name is charged in full before it starts and
+  # then runs to its end, so that a budget or a deadline cannot cut it in half.
+
+  @doc "Removes a file, or a directory with nothing in it."
+  def remove(state, path) do
+    at_path(state, path, fn state, path ->
+      in_one_step(state, path, 0, fn state ->
+        case stat(state, path) do
+          {:ok, %{type: :directory}, state} -> remove_empty(state, path)
+          {:ok, %{type: type, size: size}, state} -> unlink(state, path, if(type == :regular, do: size, else: 0))
+          {:error, :enoent, state} -> why_missing(state, path)
+          error -> error
+        end
+      end)
+    end)
+  end
+
+  @doc "Removes a directory with nothing in it."
+  def remove_directory(state, path) do
+    at_path(state, path, fn state, path ->
+      in_one_step(state, path, 0, fn state ->
+        case stat(state, path) do
+          {:ok, %{type: :directory}, state} -> remove_empty(state, path)
+          {:ok, _file, state} -> {:error, :enotdir, state}
+          {:error, :enoent, state} -> why_missing(state, path)
+          error -> error
+        end
+      end)
+    end)
+  end
+
+  @doc "Makes a directory in one that is there."
+  def make_directory(state, path) do
+    at_path(state, path, fn state, path ->
+      in_one_step(state, path, 0, fn state ->
+        case stat(state, path) do
+          {:ok, _taken, state} -> {:error, :eexist, state}
+          {:error, :enoent, state} -> make_one(state, path)
+          error -> error
+        end
+      end)
+    end)
+  end
+
+  defp make_one(state, path) do
+    with {:ok, state} <- within(state, changeable(state, path, "w")),
+         {:ok, [], state} <- missing(state, Backend.dirname(path), []),
+         {:ok, state} <- within(state, directory_room(state, [path])),
+         {:ok, state} <- call(state, 0, {:write, path}, &Backend.mkdir(&1, path)) do
+      {:ok, made(state, [path])}
+    else
+      {:ok, _missing, state} -> {:error, :enoent, state}
+      error -> error
+    end
+  end
+
+  defp unlink(state, path, size) do
+    with {:ok, state} <- within(state, changeable(state, path, "w")),
+         {:ok, state} <- call(state, 0, {:write, path}, &Backend.rm(&1, path)) do
+      {:ok, state |> release(size) |> detach(path) |> keep_directory(Backend.dirname(path))}
+    end
+  end
+
+  # In C a directory stays when the last thing in it goes. A file system may know
+  # one only by its files, as `VFS.Memory` does, so it is made if it went too.
+  # This makes nothing new: one a script made was counted when it was made, and
+  # any other was the host's.
+  defp keep_directory(state, "/"), do: state
+
+  defp keep_directory(state, path) do
+    with {:error, :enoent, state} <- stat(state, path),
+         {:ok, state} <- call(state, 0, {:write, path}, &Backend.mkdir(&1, path)) do
+      state
+    else
+      {:ok, _there, state} -> state
+      {:error, _kind, state} -> state
+    end
+  end
+
+  # In C a path below a file is not a directory, rather than not there.
+  defp why_missing(state, path) do
+    case missing(state, Backend.dirname(path), []) do
+      {:error, :enotdir, state} -> {:error, :enotdir, state}
+      {_outcome, _detail, state} -> {:error, :enoent, state}
+    end
+  end
+
+  defp remove_empty(state, "/"), do: {:error, :eacces, state}
+
+  defp remove_empty(state, path) do
+    # Removing where a file system is mounted would only empty it.
+    with {:ok, state} <- within(state, if(Backend.mounted?(state.cold.files.fs, path), do: {:error, :eacces}, else: :ok)),
+         {:ok, state} <- within(state, changeable(state, path, "w")),
+         {:ok, {[], 0}, state} <- call(state, 0, {:write, path}, &Backend.readdir(&1, path, 0)),
+         {:ok, state} <- call(state, 0, {:write, path}, &Backend.rmdir(&1, path)) do
+      state = update(state, &%{&1 | directories: MapSet.delete(&1.directories, path)})
+      {:ok, keep_directory(state, Backend.dirname(path))}
+    else
+      {:error, :e2big, state} -> {:error, :enotempty, state}
+      error -> error
+    end
+  end
+
+  @doc """
+  Moves a file, over another one if there is one. Directories are not moved.
+  A file system has no call for this, so the file is copied and then removed.
+  """
+  def rename(state, from, to) do
+    with {:ok, from, state} <- resolve(state, from),
+         {:ok, to, state} <- resolve(state, to) do
+      state = state |> flush_path(from, nil) |> flush_path(to, nil)
+
+      case size_of(state, from) do
+        {:ok, nil, state} -> why_missing(state, from)
+        {:ok, _size, state} when from == to -> {:ok, state}
+        {:ok, size, state} -> in_one_step(state, to, size, &move_file(&1, from, to, size))
+        {:error, :eisdir, state} -> {:error, :enotsup, state}
+        error -> error
+      end
+    else
+      {:error, kind, _shown, state} -> {:error, kind, state}
+    end
+  end
+
+  # VFS WORKAROUND: `vfs` 0.1.0 has no rename, so the file is copied and the
+  # source removed. See https://github.com/elixir-ai-tools/vfs/issues/4.
+  defp move_file(state, from, to, size) do
+    with {:ok, state} <- within(state, changeable(state, from, "w")),
+         {:ok, state} <- within(state, changeable(state, to, "w")),
+         {:ok, state} <- within(state, fits(state, size)),
+         {:ok, old, state} <- size_of(state, to),
+         {:ok, content, state} <- read_whole(state, from, size),
+         # The copy takes no room, as the file it is made from goes next.
+         {:ok, state} <- write_file(state, to, own(content), old) do
+      state = if old, do: state |> release(old) |> detach(to), else: state
+
+      case call(state, 0, {:write, from}, &Backend.rm(&1, from)) do
+        {:ok, state} ->
+          {:ok, state |> retarget(from, to) |> keep_directory(Backend.dirname(from))}
+
+        # Both are there now, and the new one counts. From here on a rename needs
+        # room for a second copy, so this cannot go past the limits again.
+        {:error, kind, state} ->
+          {:error, kind, update(state, &%{&1 | bytes: &1.bytes + size, files: &1.files + 1, copies_stay?: true})}
+      end
+    end
+  end
+
+  # A rename takes no more room, unless the old file may stay where it is.
+  defp fits(%{cold: %{files: files}}, size) do
+    cond do
+      size > files.limits.max_file_bytes -> {:error, :efbig}
+      files.copies_stay? -> allowed(files, size, size, 1)
+      true -> :ok
+    end
+  end
+
+  @doc "What there is at a path: its type, size and time of change."
+  def attributes(state, path) do
+    at_path(state, path, &stat/2)
+  end
+
+  @doc "The names in a directory, in order."
+  def list(state, path) do
+    at_path(state, path, fn state, path ->
+      # No more are taken from the file system than the budget can pay for.
+      max = affordable_names(state)
+
+      case call(state, 0, {:write, path}, &Backend.readdir(&1, path, max)) do
+        {:ok, {names, taken}, state} -> {:ok, Enum.sort(names), charge_names(state, taken)}
+        {:error, :e2big, state} -> {:error, :e2big, charge_names(state, max + 1)}
+        error -> error
+      end
+    end)
+  end
+
+  defp affordable_names(%{max_instructions: :infinity}), do: Limits.max_element_count()
+
+  defp affordable_names(%{max_instructions: max, instruction_count: tally}) do
+    left = div(max(max - tally, 0) * Limits.work_per_instruction(), @name_units)
+    min(left, Limits.max_element_count())
+  end
+
+  defp charge_names(state, count), do: state |> Limits.charge!(@name_units * count) |> State.check_deadline!()
+
+  # Resolves the path and saves what is waiting to be written to it.
+  defp at_path(state, path, fun) do
+    case resolve(state, path) do
+      {:ok, path, state} -> fun.(flush_path(state, path, nil), path)
+      # The path as it may be shown, which for one that is too long is its start.
+      {:error, kind, shown, state} -> {:error, kind, shown, state}
+    end
+  end
+
+  # Charges for a step on a name: a few calls, each of which may look through
+  # everything, one for each directory on the way, and the bytes it moves.
+  defp in_one_step(state, path, bytes, fun) do
+    calls = 6 + length(Backend.split(path))
+    units = calls * (@call_units + scan_units(state, {:write, path})) + 2 * bytes + walk_units(state)
+
+    state = state |> Limits.charge!(units) |> State.check_deadline!()
+    unlimited(state, fun)
+  end
+
+  defp release(state, size), do: update(state, &%{&1 | bytes: max(&1.bytes - size, 0), files: max(&1.files - 1, 0)})
+
+  # The open files on `path` have no file any more, so they can only be closed.
+  defp detach(state, path), do: each_on(state, path, fn _handle -> %Handle{type: :gone} end)
+
+  # The open files follow a file that is moved.
+  defp retarget(state, from, to), do: each_on(state, from, &%{&1 | path: to, temp?: false})
+
+  defp each_on(state, path, fun) do
+    Enum.reduce(state.cold.files.handles, state, fn
+      {id, %{path: ^path} = handle}, state -> put(state, id, fun.(handle))
+      _other, state -> state
+    end)
   end
 
   # ── writing ────────────────────────────────────────────────────────────────
@@ -855,6 +1158,9 @@ defmodule Lua.VM.Files do
       %{type: type} when type in [:stdin, :stdout] ->
         {:error, :espipe, state}
 
+      %{type: :gone} ->
+        {:error, :ebadf, state}
+
       %{path: path, type: type} ->
         state = flush_path(state, path, id)
         flushed = if type == :write, do: flush(state, id), else: {:ok, state}
@@ -915,6 +1221,7 @@ defmodule Lua.VM.Files do
 
   # ── messages ───────────────────────────────────────────────────────────────
 
+  defp errno(:e2big), do: {7, "Too many entries"}
   defp errno(:enoent), do: {2, "No such file or directory"}
   defp errno(:ebadf), do: {9, "Bad file descriptor"}
   defp errno(:eacces), do: {13, "Permission denied"}

@@ -46,6 +46,7 @@ defmodule Lua.Files.Backend do
   def normalize(path), do: VFS.Path.normalize(path)
   def split(path), do: VFS.Path.split(path)
   def join(base, name), do: VFS.Path.join(base, name)
+  def dirname(path), do: VFS.Path.dirname(path)
 
   # ── calls ──────────────────────────────────────────────────────────────────
 
@@ -98,17 +99,31 @@ defmodule Lua.Files.Backend do
     chunks |> IO.iodata_to_binary() |> binary_part(0, min(size, length))
   end
 
-  @doc "Writes a whole file, making the directories above it that are missing."
-  def write(fs, path, content) do
-    guard(:write, path, fn ->
-      case VFS.write_file(fs, path, content) do
-        {:ok, fs} ->
-          {:ok, fs!(fs)}
+  @doc "Writes a whole file. `:enoent` when a directory above it is missing."
+  def write(fs, path, content), do: guard(:write, path, fn -> fs |> VFS.write_file(path, content) |> done() end)
 
-        {:error, %{kind: :enoent}} ->
-          with {:ok, fs} <- mkdir(fs, VFS.Path.dirname(path)) do
-            fs |> VFS.write_file(path, content) |> done()
-          end
+  def rm(fs, path), do: guard(:remove, path, fn -> fs |> VFS.rm(path, recursive: false) |> done() end)
+
+  @doc "Removes a directory the caller has seen to be empty."
+  def rmdir(fs, path), do: guard(:remove, path, fn -> fs |> VFS.rm(path, recursive: true) |> done() end)
+
+  def mkdir(fs, path), do: guard(:make_directory, path, fn -> fs |> VFS.mkdir(path, parents: true) |> done() end)
+
+  @doc """
+  The names in a directory with how many entries were taken to find them, or
+  `:e2big` when there are more than `max`.
+  """
+  def readdir(fs, path, max) do
+    guard(:list, path, fn ->
+      case VFS.readdir(fs, path) do
+        {:ok, names, fs} ->
+          names = Enum.take(names, max + 1)
+
+          taken = length(names)
+
+          if taken > max,
+            do: {:error, :e2big},
+            else: {:ok, {Enum.filter(names, &name?/1), taken}, fs!(fs)}
 
         error ->
           error(error)
@@ -116,9 +131,8 @@ defmodule Lua.Files.Backend do
     end)
   end
 
-  def rm(fs, path), do: guard(:remove, path, fn -> fs |> VFS.rm(path, recursive: false) |> done() end)
-
-  def mkdir(fs, path), do: guard(:make_directory, path, fn -> fs |> VFS.mkdir(path, parents: true) |> done() end)
+  # A name that is not one step down could lead anywhere.
+  defp name?(name), do: is_binary(name) and name not in ["", ".", ".."] and not String.contains?(name, ["/", <<0>>])
 
   defp guard(operation, path, fun) do
     fun.()
@@ -171,6 +185,17 @@ defmodule Lua.Files.Backend do
       nil -> nil
     end
   end
+
+  @doc "Whether a file system is mounted at `path`."
+  def mounted?(%VFS{} = vfs, path) do
+    case owner(vfs, path) do
+      {_fs, "/"} -> true
+      {fs, inner} -> mounted?(fs, inner)
+      nil -> false
+    end
+  end
+
+  def mounted?(_fs, _path), do: false
 
   # VFS WORKAROUND: there is no way to ask about one path of a mount table, so
   # the mount that holds it is found here (`owner/2`, which `scan_size/3` also

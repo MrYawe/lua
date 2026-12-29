@@ -9,6 +9,7 @@ defmodule Lua.TestFiles do
   #   * `:ignores_range` hands back the whole file whatever range is asked for
   #   * `:strict_range` refuses a range that starts at or past the end of a file
   #   * `:endless` lists a directory without end
+  #   * `:strict` writes a file only into a directory that was made
   #   * `:empty_chunks` streams nothing, forever
   #   * `:short_read` stops before the end of what is asked for
   #   * `:zero_size` and `:nil_size` do not know how long a file is
@@ -79,7 +80,7 @@ defimpl VFS.Mountable, for: Lua.TestFiles do
   def stat(fs, path), do: failing(fs, :stat, do: wrap(fs, Mountable.stat(fs.files, path)))
 
   def readdir(%{kind: :endless} = fs, _path), do: {:ok, Stream.repeatedly(fn -> "again" end), fs}
-  def readdir(fs, path), do: wrap(fs, Mountable.readdir(fs.files, path))
+  def readdir(fs, path), do: failing(fs, :readdir, do: wrap(fs, Mountable.readdir(fs.files, path)))
 
   def stream_read(%{kind: :ignores_range} = fs, path, _opts), do: wrap(fs, Mountable.stream_read(fs.files, path, []))
 
@@ -111,6 +112,13 @@ defimpl VFS.Mountable, for: Lua.TestFiles do
     do: {:error, VFS.Error.new(:enospc, path: path)}
 
   def write_file(%{kind: :flaky}, path, content, _opts) when content != "", do: {:error, VFS.Error.new(:eio, path: path)}
+
+  def write_file(%{kind: :strict} = fs, path, content, opts) do
+    case Mountable.stat(fs.files, VFS.Path.dirname(path)) do
+      {:ok, %{type: :directory}, _files} -> change(fs, path, &Mountable.write_file(&1, path, content, opts))
+      _missing -> {:error, VFS.Error.new(:enoent, path: path)}
+    end
+  end
 
   def write_file(fs, path, content, opts),
     do: failing(fs, writing(content), do: change(fs, path, &Mountable.write_file(&1, path, content, opts)))
