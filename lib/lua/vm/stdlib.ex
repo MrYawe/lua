@@ -25,6 +25,13 @@ defmodule Lua.VM.Stdlib do
 
   # Installed in this order: it is the order `pairs(_G)` and
   # `pairs(package.loaded)` report the library tables in.
+  # What one call of the `:stdout` function costs, in units of native work: as
+  # much as one use of a file.
+  @stdout_call_units 256
+
+  @foreign_value_message "the :stdout function raised an error value of another Lua state, " <>
+                           "which cannot be used in this one"
+
   @libraries [
     Lua.VM.Stdlib.String,
     Lua.VM.Stdlib.Math,
@@ -187,13 +194,39 @@ defmodule Lua.VM.Stdlib do
     output = strings |> Enum.reverse() |> Enum.intersperse("\t")
     state = Limits.charge!(state, IO.iodata_length(output))
 
-    write_stdout(IO.iodata_to_binary([output, "\n"]))
+    state = write_output(state, IO.iodata_to_binary([output, "\n"]))
 
     {[], state}
   end
 
   @doc false
-  # Where everything a script prints goes.
+  # Where everything a script prints goes: to the host's `:stdout` function
+  # when it gave one, and else to its stdout.
+  def write_output(%{cold: %{stdout: nil}} = state, data) do
+    write_stdout(data)
+    state
+  end
+
+  # A call of the function costs something however little it is given: the host
+  # may send a message or write a row for each one. The bytes are charged by the
+  # caller, with or without a function.
+  #
+  # The function was handed no state, so nothing it raises can name anything in
+  # this one. The script goes on from the state as it was when it wrote, with the
+  # output already charged.
+  def write_output(%{cold: %{stdout: fun}} = state, data) do
+    state = Limits.charge!(state, @stdout_call_units)
+
+    try do
+      fun.(data)
+      state
+    rescue
+      exception ->
+        reraise Map.put(ProtectedCall.disown(exception, @foreign_value_message), :__lua_state__, state), __STACKTRACE__
+    end
+  end
+
+  # What reaches the host's stdout.
   #
   # Lua strings are byte strings and a byte-oriented operation can leave
   # bytes that are not valid UTF-8, so what reaches the device depends on what
@@ -209,7 +242,7 @@ defmodule Lua.VM.Stdlib do
   #     result is deterministic and the valid text around it is untouched.
   #
   # The bytes go out in one request so concurrent writers cannot split them.
-  def write_stdout(line) do
+  defp write_stdout(line) do
     cond do
       ascii_only?(line) -> IO.write(line)
       byte_device?() -> IO.binwrite(line)

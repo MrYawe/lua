@@ -132,6 +132,8 @@ defmodule Lua do
     e.g. `sandbox: Lua.Sandbox.allow("os.getenv")`. The default is `Lua.Sandbox.default()`.
   * `:sandboxed` and `:exclude` - the older form of `:sandbox`, see
     [below](#new/1-the-older-form-sandboxed-and-exclude).
+  * `:stdout` - a function of one argument that is given what scripts print, in place of the
+    host's stdout. See [below](#new/1-taking-what-scripts-print).
   * `:debug` - (default `false`) when `true`, internal Lua VM frames are preserved in stack traces
     instead of being pruned. Useful when debugging library bugs.
   * `:max_call_depth` - (default `:infinity`) caps the depth of nested function calls. When a
@@ -344,6 +346,34 @@ defmodule Lua do
   * `:max_function_terms` - (default 4,000,000) the most terms a function made while Lua runs may
     capture. Accepts a positive integer or `:infinity`.
 
+  ## Taking what scripts print
+
+  `:stdout` is given everything `print` writes, and `io.write` and `io.stderr`
+  when scripts have `io` (see `Lua.Sandbox.files/3`), as the bytes a script
+  wrote. One `print` is one call, with its newline; `io.write` is one call for
+  each argument.
+
+      iex> me = self()
+      iex> lua = Lua.new(stdout: &send(me, {:out, &1}))
+      iex> {_, _lua} = Lua.eval!(lua, ~S[print("a", 1)])
+      iex> receive do
+      ...>   {:out, text} -> text
+      ...> end
+      "a\\t1\\n"
+
+  The function runs in the process that runs the script, and what it returns is
+  ignored. It cannot change the Lua state, so to collect the output, send it to
+  a process, or write it to an `IO` device with `IO.binwrite/2`. The bytes need
+  not be valid UTF-8. To keep them as they are in a `StringIO`, open it with
+  `StringIO.open("", encoding: :latin1)`: one opened the default way stores
+  `é` as `Ã©`. What the function raises is an error of the script, as from any
+  host function.
+
+  A call costs a script instructions for itself and for the bytes passed, so
+  `:max_instructions` bounds the output. That budget is for the script's work and
+  is not a size for what you keep: a host that collects output should set a limit
+  of its own on it.
+
   ## Random numbers
 
   The generator behind `math.random` is part of the state, like everything
@@ -494,6 +524,7 @@ defmodule Lua do
     opts =
       Keyword.validate!(opts, [
         :sandbox,
+        stdout: nil,
         sandboxed: @default_sandbox,
         exclude: [],
         debug: false,
@@ -529,6 +560,7 @@ defmodule Lua do
     gc_auto? = validate_gc!(Keyword.fetch!(opts, :gc))
     gc_minor_after = validate_gc_minor_after!(Keyword.fetch!(opts, :gc_minor_after))
     gc_major_pause = validate_gc_major_pause!(Keyword.fetch!(opts, :gc_major_pause))
+    stdout = validate_stdout!(Keyword.fetch!(opts, :stdout))
 
     lua =
       case Keyword.fetch(opts, :sandbox) do
@@ -559,6 +591,8 @@ defmodule Lua do
             major_pause: gc_major_pause
         }
     }
+
+    state = if stdout, do: %{state | cold: %{state.cold | stdout: stdout}}, else: state
 
     %{lua | debug: debug, gc_auto?: gc_auto?, state: if(gc_auto?, do: GC.start_pacing(state), else: state)}
   end
@@ -783,6 +817,11 @@ defmodule Lua do
     raise ArgumentError,
           ":max_decode_nodes must be a positive integer or :infinity, got: #{inspect(other)}"
   end
+
+  defp validate_stdout!(fun) when is_nil(fun) or is_function(fun, 1), do: fun
+
+  defp validate_stdout!(other),
+    do: raise(ArgumentError, ":stdout must be a function of one argument, got: #{inspect(other)}")
 
   defp validate_gc!(:manual), do: false
   defp validate_gc!(:auto), do: true
