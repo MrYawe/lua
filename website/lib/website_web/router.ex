@@ -20,6 +20,33 @@ defmodule DemoWeb.Router do
     plug :accepts, ["json"]
   end
 
+  # Run sends a name and a source. A browser writes a byte of the source as six
+  # at most (`\u0001`), and sends no more than one character over the source
+  # limit, so that the server can say it is too long. The rest is the name and
+  # the JSON around them.
+  @run_max_body_bytes 6 * (Website.ClientInput.max_source_bytes() + 1) + 200
+
+  @doc "The largest body of a request to run an example of the reference page."
+  def run_max_body_bytes, do: @run_max_body_bytes
+
+  # The reference page's Run button. It is called by the page's own script, with
+  # the page's session and token.
+  pipeline :example_run do
+    plug :accepts, ["json"]
+    plug :fetch_session
+
+    # The route reads its own body, ahead of the token check, which looks among
+    # the parsed parameters.
+    plug Plug.Parsers,
+      parsers: [:json],
+      json_decoder: Phoenix.json_library(),
+      length: @run_max_body_bytes
+
+    plug :protect_from_forgery
+    plug :put_secure_browser_headers
+    plug DemoWeb.Plugs.Visitor
+  end
+
   scope "/", DemoWeb do
     get "/health", PageController, :health
   end
@@ -37,6 +64,14 @@ defmodule DemoWeb.Router do
     live "/tour", TourLive, :index
     live "/tour/:slug", TourLive, :lesson
     live "/reference/opcodes", OpcodesLive, :index
+    get "/reference/stdlib", PageController, :stdlib
+  end
+
+  scope "/", DemoWeb do
+    pipe_through :example_run
+
+    post "/reference/stdlib/run", PageController, :run_example,
+      metadata: %{max_body_bytes: @run_max_body_bytes}
   end
 
   # Other scopes may use custom stacks.
